@@ -164,6 +164,16 @@ class Collector:
         out["seoul"] = str(s.get("route_id") or res.get("seoul_route_id") or "")
         return out
 
+    def route_schedule(self, name: str, block: dict, default: str) -> str:
+        """노선 블록에 schedule이 있으면 그 시간표 이름을 쓴다(2026-12-01 추가, 출근 전용 노선용).
+        없으면 출처 기본 시간표(bus_gbis·bus_seoul). config.yaml schedules에 없는 이름이면
+        기록을 놓치지 않도록 기본 시간표로 돌아가고 경고를 남긴다."""
+        sch = str((block or {}).get("schedule") or default)
+        if sch != default and sch not in (self.cfg.get("schedules") or {}):
+            logging.warning("%s: 시간표 '%s'가 config.yaml schedules에 없어 기본 시간표 '%s'로 수집합니다.", name, sch, default)
+            return default
+        return sch
+
     def build_jobs(self) -> list[Job]:
         jobs: list[Job] = []
         key = self.env.get("DATA_GO_KR_KEY", "")
@@ -173,7 +183,7 @@ class Collector:
             name = r["name"]
             if "gbis" in r:
                 if ids["gbis"]:
-                    jobs.append(Job(f"bus_gbis:{name}", "bus_gbis", "gbis_buslocation",
+                    jobs.append(Job(f"bus_gbis:{name}", self.route_schedule(name, r.get("gbis"), "bus_gbis"), "gbis_buslocation",
                                     lambda now, r=r, rid=ids["gbis"]: self.poll_bus("bus_gbis", r["name"], rid, now)))
                 else:
                     missing.append(f"{name}(GBIS)")
@@ -185,7 +195,7 @@ class Collector:
                     missing.append(f"{name}(TAGO)")
             if "seoul" in r:
                 if ids["seoul"]:
-                    jobs.append(Job(f"bus_seoul:{name}", "bus_seoul", "seoul_buspos",
+                    jobs.append(Job(f"bus_seoul:{name}", self.route_schedule(name, r.get("seoul"), "bus_seoul"), "seoul_buspos",
                                     lambda now, r=r, rid=ids["seoul"]: self.poll_bus("bus_seoul", r["name"], rid, now)))
                 else:
                     missing.append(f"{name}(서울)")
@@ -215,6 +225,9 @@ class Collector:
                 jobs.append(Job(f"seoul_link:{link}", "seoul_link", "seoul_traffic",
                                 lambda now, link=str(link): self.poll_seoul_link(link, now)))
         logging.info("수집 작업 %d개: %s", len(jobs), ", ".join(j.id for j in jobs))
+        own = [f"{j.id}={j.schedule}" for j in jobs if j.id.startswith("bus_") and j.schedule != j.id.split(":")[0]]
+        if own:
+            logging.info("노선별 시간표: %s", ", ".join(own))
         return jobs
 
     # ------------------------------------------------------------------ 공통 기록

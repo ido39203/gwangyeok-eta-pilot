@@ -221,6 +221,31 @@ def main() -> None:
         recs = {j: list(read_jsonl(P.raw / j / f"{day}.jsonl")) for j in ["bus_gbis", "bus_seoul", "road_ex", "weather", "seoul_link"]}
         g7770 = [r for r in recs["bus_gbis"] if r["route"] == "7770"]
         check(f"GBIS 7770 호출 수 = {gbis_every} 간격 슬롯 수(config 기준)", len(g7770) == exp_gbis, f"{len(g7770)} vs {exp_gbis}")
+        # 노선별 시간표(2026-12-01): gbis 블록에 schedule이 있는 노선(출근 전용)만 그 시간표를 쓴다
+        am_routes = {r["name"] for r in cfg["routes"] if (r.get("gbis") or {}).get("schedule") == "bus_gbis_am"}
+        gb_jobs = {j.id.split(":", 1)[1]: j.schedule for j in col.jobs if j.id.startswith("bus_gbis:")}
+        check("노선별 시간표: schedule을 적은 노선만 bus_gbis_am, 나머지는 bus_gbis",
+              bool(am_routes) and all(s == ("bus_gbis_am" if n in am_routes else "bus_gbis") for n, s in gb_jobs.items()),
+              f"bus_gbis_am {sorted(am_routes)}")
+        exp_am, am_every = expected_slots(cfg["schedules"]["bus_gbis_am"], ticks, False)
+        am_counts = {n: sum(1 for r in recs["bus_gbis"] if r["route"] == n) for n in am_routes}
+        check(f"출근 전용 노선 평일 출근 호출 수 = {am_every} 간격 슬롯 수",
+              all(c == exp_am for c in am_counts.values()), f"{sorted(am_counts.values())} vs {exp_am}")
+        am_wins = cfg["schedules"]["bus_gbis_am"]
+        check("bus_gbis_am: 평일 05:30·09:59는 1분, 10:00·17:00·주말·공휴일은 부르지 않음",
+              window_interval(am_wins, wed.replace(hour=5, minute=30), False) == (60, 0)
+              and window_interval(am_wins, wed.replace(hour=9, minute=59), False) == (60, 0)
+              and window_interval(am_wins, wed.replace(hour=10, minute=0), False) is None
+              and window_interval(am_wins, wed.replace(hour=17, minute=0), False) is None
+              and window_interval(am_wins, wed.replace(hour=12, minute=0), True) is None)
+        cfg_bad = yaml.safe_load(yaml.safe_dump(cfg, allow_unicode=True))
+        bad_name = sorted(am_routes)[0]
+        for r in cfg_bad["routes"]:
+            if r["name"] == bad_name:
+                r["gbis"]["schedule"] = "없는_시간표"
+        col_bad = collect.Collector(base_dir=base, http=http, clock=clock, env=env, cfg=cfg_bad)
+        check("노선별 시간표: 없는 이름이면 기본 시간표(bus_gbis)로 수집",
+              {j.id: j.schedule for j in col_bad.jobs}.get(f"bus_gbis:{bad_name}") == "bus_gbis")
         check("TAGO 호출 없음(2026-11-20 TAGO 수집 중단)", not (P.raw / "bus_tago").exists())
         check("서울 9401 호출 수 = 1분 간격 슬롯 수", len(recs["bus_seoul"]) == exp_1min, f"{len(recs['bus_seoul'])} vs {exp_1min}")
         check("도로공사 호출 수 = 5분 간격 슬롯 수", len(recs["road_ex"]) == exp_ex, f"{len(recs['road_ex'])} vs {exp_ex}")
@@ -308,7 +333,8 @@ def main() -> None:
         clock.t = datetime(2026, 10, 9, 8, 0, 1, tzinfo=KST)  # 한글날(금) = 공휴일
         hol_ticks = [clock.t, datetime(2026, 10, 9, 8, 0, 50, tzinfo=KST)]  # 아래에서 tick()을 두 번 부른 시각
         # 가짜 API가 노선 ID를 돌려주는 노선만 수집된다(M4101은 가짜 API에 없음) → 평일에 실제로 부른 노선 수를 기준으로
-        n_gbis_routes = len({r["route"] for r in recs["bus_gbis"]})
+        # 출근 전용 노선(bus_gbis_am)은 공휴일에 부르지 않으므로 뺀다(2026-12-01)
+        n_gbis_routes = len({r["route"] for r in recs["bus_gbis"]} - am_routes)
         hol_slots, hol_every = expected_slots(cfg["schedules"]["bus_gbis"], hol_ticks, True)
         col2 = collect.Collector(base_dir=base, http=http, clock=clock, env=env, cfg=cfg2)
         col2.tick()
@@ -323,6 +349,8 @@ def main() -> None:
         g9 = list(read_jsonl(P.raw / "bus_gbis" / "2026-10-09.jsonl"))
         check(f"공휴일 08:00은 주말 시간표({hol_every})로 GBIS 호출(노선 {n_gbis_routes}개)",
               len(g9) == n_gbis_routes * hol_slots, f"{len(g9)} vs {n_gbis_routes * hol_slots}")
+        check("공휴일에는 출근 전용 노선을 부르지 않음", not ({r["route"] for r in g9} & am_routes),
+              str(sorted({r["route"] for r in g9} & am_routes)))
         # 호출 수만으로는 평일 시간표와 구분이 안 될 수 있어(08:00:01·08:00:50은 1분 간격에서도 같은 칸) 실제로 쓴 간격도 본다
         hol_iv = window_interval(cfg["schedules"]["bus_gbis"], hol_ticks[0], True)
         used = {col2.last_slot[j.id][0] for j in col2.jobs if j.schedule == "bus_gbis" and j.id in col2.last_slot}
